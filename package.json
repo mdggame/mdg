@@ -1,0 +1,8 @@
+{
+  "name": "mdg-server",
+  "version": "1.0.0",
+  "description": "MDG: общие теги и мультиплеер",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
