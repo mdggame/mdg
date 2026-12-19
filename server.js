@@ -8,6 +8,19 @@ let tags=[];try{tags=JSON.parse(fs.readFileSync(TF,'utf8'));if(!Array.isArray(ta
 let dirty=false;
 function save(){if(!dirty)return;dirty=false;fs.writeFile(TF+'.tmp',JSON.stringify(tags),e=>{if(!e)fs.rename(TF+'.tmp',TF,()=>{})})}
 setInterval(save,5000);process.on('SIGTERM',()=>{try{fs.writeFileSync(TF,JSON.stringify(tags))}catch(e){}process.exit(0)});
+
+// ---------- внешняя база (Upstash Redis, бесплатно): теги переживают перезапуск и сон сервера ----------
+const RURL=(process.env.UPSTASH_REDIS_REST_URL||'').replace(/\/$/,''),RTOK=process.env.UPSTASH_REDIS_REST_TOKEN||'',HKEY='mdg:tags';
+async function rcmd(c){const r=await fetch(RURL,{method:'POST',headers:{Authorization:'Bearer '+RTOK,'Content-Type':'application/json'},body:JSON.stringify(c)});if(!r.ok)throw new Error('redis http '+r.status);const j=await r.json();if(j.error)throw new Error(j.error);return j.result}
+const rq=[];let rbusy=false;
+function rpush(c){if(!RURL)return;rq.push(c);rrun()}
+async function rrun(){if(rbusy)return;rbusy=true;while(rq.length){try{await rcmd(rq[0]);rq.shift()}catch(e){console.error('redis write failed:',e.message);if(rq.length>500)rq.splice(0,rq.length-500);await new Promise(r=>setTimeout(r,3000))}}rbusy=false}
+async function rload(){if(!RURL){console.log('Внешняя база не задана: теги хранятся в файле (на бесплатном хостинге он стирается).');return}
+ try{let cur='0',got=[];do{const r=await rcmd(['HSCAN',HKEY,cur,'COUNT','20']);cur=String(r[0]);const a=r[1]||[];for(let i=0;i<a.length;i+=2){try{const o=JSON.parse(a[i+1]);if(o&&o.id&&o.d)got.push(o)}catch(e){}}}while(cur!=='0');
+  const have=new Set(tags.map(x=>x.id)),add=got.filter(x=>!have.has(x.id));tags=tags.concat(add).sort((a,b)=>(a.d.t||0)-(b.d.t||0));
+  while(tags.length>MAX_TAGS){const o=tags.shift();rpush(['HDEL',HKEY,o.id])}dirty=true;add.forEach(x=>broadcast({t:'tag',id:x.id,d:x.d}));
+  tags.forEach(x=>{if(!got.some(g=>g.id===x.id))rpush(['HSET',HKEY,x.id,JSON.stringify(x)])});console.log('redis: загружено тегов',got.length)}catch(e){console.error('redis load failed:',e.message)}}
+const chatLog=[];
 // ---------- http ----------
 const HP=['index.html','public/index.html'].map(f=>path.join(__dirname,f)).find(f=>fs.existsSync(f));if(!HP){console.error('Не найден index.html рядом с server.js');process.exit(1)}
 const html=fs.readFileSync(HP),gz=zlib.gzipSync(html,{level:9}),etag='"'+crypto.createHash('md5').update(html).digest('hex')+'"';
@@ -19,8 +32,8 @@ const server=http.createServer((req,res)=>{
   if((req.headers['accept-encoding']||'').includes('gzip')){h['Content-Encoding']='gzip';res.writeHead(200,h);res.end(gz)}else{res.writeHead(200,h);res.end(html)}return}
  if(u.pathname==='/health'){res.writeHead(200);return res.end('ok')}
  if(ADMIN&&u.searchParams.get('key')===ADMIN){
-  if(u.pathname==='/admin/clear'){tags=[];dirty=true;save();broadcast({t:'clear'});res.writeHead(200);return res.end('cleared')}
-  if(u.pathname==='/admin/del'){const id=u.searchParams.get('id');const n=tags.length;tags=tags.filter(x=>x.id!==id);dirty=true;broadcast({t:'tagdel',id});res.writeHead(200);return res.end('deleted '+(n-tags.length))}
+  if(u.pathname==='/admin/clear'){tags=[];dirty=true;save();rpush(['DEL',HKEY]);broadcast({t:'clear'});res.writeHead(200);return res.end('cleared')}
+  if(u.pathname==='/admin/del'){const id=u.searchParams.get('id');const n=tags.length;tags=tags.filter(x=>x.id!==id);dirty=true;rpush(['HDEL',HKEY,id]);broadcast({t:'tagdel',id});res.writeHead(200);return res.end('deleted '+(n-tags.length))}
   if(u.pathname==='/admin/stats'){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({tags:tags.length,players:clients.size}))}}
  res.writeHead(404);res.end('not found')});
 // ---------- websocket (minimal RFC 6455) ----------
@@ -38,7 +51,7 @@ server.on('upgrade',(req,socket)=>{
  socket.on('data',d=>{c.buf=Buffer.concat([c.buf,d]);if(c.buf.length>MAX_MSG*2){socket.destroy();return}try{parse(c)}catch(e){socket.destroy()}});
  const drop=()=>{if(!clients.has(c))return;clients.delete(c);players.delete(c.id);c.ok=false;ipCount[ip]=Math.max(0,(ipCount[ip]||1)-1)};
  socket.on('close',drop);socket.on('end',drop);socket.on('error',()=>{});
- send(c,{t:'hello',id:c.id});
+ send(c,{t:'hello',id:c.id});chatLog.slice(-8).forEach(o=>send(c,o));
  let i=Math.max(0,tags.length-SEND_TAGS),step=()=>{let n=0;while(i<tags.length&&n<10){send(c,{t:'tag',id:tags[i].id,d:tags[i].d});i++;n++}if(i<tags.length&&c.ok)setTimeout(step,15)};step()});
 function parse(c){for(;;){const b=c.buf;if(b.length<2)return;const fin=!!(b[0]&128),op=b[0]&15,mk=!!(b[1]&128);let len=b[1]&127,off=2;
  if(len===126){if(b.length<4)return;len=b.readUInt16BE(2);off=4}else if(len===127){if(b.length<10)return;if(b.readUInt32BE(2)){c.socket.destroy();return}len=b.readUInt32BE(6);off=10}
@@ -54,11 +67,12 @@ function cleanName(s){return String(s||'Игрок').replace(/[\u0000-\u001f<>]/
 function okTag(d){return d&&num(d.x,-3000,3000)&&num(d.z,-3000,3000)&&num(d.y,-20,80)&&num(d.nx,-1.01,1.01)&&num(d.nz,-1.01,1.01)&&num(d.w,.2,8)&&num(d.h,.2,8)&&typeof d.img==='string'&&d.img.length<=MAX_IMG&&/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(d.img)}
 function onMsg(c,s){let m;try{m=JSON.parse(s)}catch(e){return}if(!m||typeof m!=='object')return;
  if(m.t==='p'){const d=m.d||{};if(!num(d.x,-3000,3000)||!num(d.z,-3000,3000))return;players.set(c.id,{d:{x:d.x,y:num(d.y,-20,80)?d.y:0,z:d.z,a:num(d.a,-10,10)?d.a:0,n:cleanName(d.n),h:num(d.h,0,360)?d.h:0},t:Date.now()});return}
+ if(m.t==='c'){const now=Date.now();c.ct=Math.min(3,(c.ct===undefined?3:c.ct)+(now-(c.cl||now))/1200);c.cl=now;if(c.ct<1){send(c,{t:'err',m:'rate'});return}c.ct--;const txt=String(m.m||'').replace(/[\u0000-\u001f<>]/g,'').trim().slice(0,120);if(!txt)return;const pl=players.get(c.id),o={t:'chat',id:c.id,n:pl?pl.d.n:'Игрок',m:txt,ts:now};chatLog.push(o);if(chatLog.length>20)chatLog.shift();broadcast(o);return}
  if(m.t==='tag'){const now=Date.now();c.tok=Math.min(5,c.tok+(now-c.tt)/2000);c.tt=now;if(c.tok<1){send(c,{t:'err',m:'rate'});return}if(!okTag(m.d)){send(c,{t:'err',m:'bad'});return}c.tok--;
   let id=/^t[a-z0-9]{6,24}$/.test(String(m.id))?m.id:'t'+now.toString(36)+Math.random().toString(36).slice(2,6);if(tags.some(x=>x.id===id))id='t'+now.toString(36)+Math.random().toString(36).slice(2,8);
   const d={x:+m.d.x.toFixed(2),y:+m.d.y.toFixed(2),z:+m.d.z.toFixed(2),nx:+m.d.nx.toFixed(2),nz:+m.d.nz.toFixed(2),w:+m.d.w.toFixed(2),h:+m.d.h.toFixed(2),img:m.d.img,t:now};
-  tags.push({id,d});while(tags.length>MAX_TAGS){const o=tags.shift();broadcast({t:'tagdel',id:o.id})}dirty=true;broadcast({t:'tag',id,d})}}
+  tags.push({id,d});rpush(['HSET',HKEY,id,JSON.stringify({id,d})]);while(tags.length>MAX_TAGS){const o=tags.shift();rpush(['HDEL',HKEY,o.id]);broadcast({t:'tagdel',id:o.id})}dirty=true;broadcast({t:'tag',id,d})}}
 setInterval(()=>{const now=Date.now();players.forEach((v,k)=>{if(now-v.t>6000)players.delete(k)});if(players.size<1&&clients.size<2)return;
  const all=[];players.forEach((v,k)=>all.push({id:k,d:v.d}));clients.forEach(c=>{const list=all.filter(p=>p.id!==c.id);send(c,{t:'peers',list},true)})},100);
 setInterval(()=>{clients.forEach(c=>{if(!c.alive){c.socket.destroy();return}c.alive=false;if(!c.socket.destroyed)c.socket.write(frame(9,Buffer.alloc(0)))})},30000);
-server.listen(PORT,()=>console.log('MDG server on :'+PORT+', tags: '+tags.length));
+server.listen(PORT,()=>{console.log('MDG server on :'+PORT+', tags: '+tags.length);rload()});
