@@ -100,6 +100,7 @@ function doAuth(c,m){
 const num=(v,a,b)=>typeof v==='number'&&isFinite(v)&&v>=a&&v<=b;
 function okTag(d){return d&&num(d.x,-3000,3000)&&num(d.z,-3000,3000)&&num(d.y,-20,80)&&num(d.nx,-1.01,1.01)&&num(d.nz,-1.01,1.01)&&num(d.w,.2,8)&&num(d.h,.2,8)&&typeof d.img==='string'&&d.img.length<=MAX_IMG&&/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(d.img)}
 function onMsg(c,s){let m;try{m=JSON.parse(s)}catch(e){return}if(!m||typeof m!=='object')return;
+ if(m.t==='ping'){send(c,{t:'pong',c:+m.c||0,s:Date.now()});return}
  if(m.t==='auth'){doAuth(c,m);return}
  if(!c.auth)return;
  if(m.t==='p'){const d=m.d||{};if(!num(d.x,-3000,3000)||!num(d.z,-3000,3000))return;players.set(c.id,{d:{x:d.x,y:num(d.y,-20,80)?d.y:0,z:d.z,a:num(d.a,-10,10)?d.a:0,n:c.name,h:num(d.h,0,360)?d.h:0,k:num(d.k,0,255)?(d.k|0):0,hd:num(d.hd,0,15)?(d.hd|0):0,x:num(d.x,0,255)?(d.x|0):0},t:Date.now()});return}
